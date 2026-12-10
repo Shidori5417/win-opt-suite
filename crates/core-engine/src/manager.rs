@@ -182,6 +182,7 @@ impl TransactionManager {
                 status: record.status,
             });
         }
+        self.ensure_not_superseded(transaction_id)?;
         self.set_status(transaction_id, TransactionStatus::RollingBack, None)?;
         self.revert_transaction(transaction_id, None)
             .map(|()| TransactionStatus::RolledBack)
@@ -203,13 +204,13 @@ impl TransactionManager {
     }
 
     /// ADR-0004: refuses to roll back `target` when a newer `COMMITTED`
-    /// transaction also changed one of its `APPLIED` resources (LIFO order).
+    /// transaction also changed one of its unreverted resources (LIFO order).
     fn ensure_not_superseded(&self, target: &TransactionId) -> AppResult<()> {
         let mine: BTreeSet<ResourceId> = self
             .store
             .steps(target)?
             .into_iter()
-            .filter(|s| s.status == StepStatus::Applied)
+            .filter(|s| s.status != StepStatus::Reverted)
             .map(|s| s.resource)
             .collect();
         if mine.is_empty() {
@@ -559,6 +560,29 @@ mod tests {
         fx.provider.with(|i| i.fail_revert.clear());
         assert_eq!(fx.mgr.recover(&id).unwrap(), TransactionStatus::RolledBack);
         assert_eq!(fx.provider.get(&reg("B", 0)), None);
+    }
+
+    #[test]
+    fn recovery_preserves_a_newer_committed_change() {
+        let fx = fx();
+        fx.provider.with(|i| {
+            i.fail_apply.insert(reg("C", 0).resource_id());
+            i.fail_revert.insert(reg("B", 0).resource_id());
+        });
+        fx.mgr.apply(&four(), None, &facts()).unwrap_err();
+        fx.provider.with(|i| i.fail_revert.clear());
+        let old = TransactionId::new("tx-0001");
+        let new = fx
+            .mgr
+            .apply(&[manifest("tweak.b", vec![reg("B", 2)])], None, &facts())
+            .unwrap();
+        assert!(matches!(
+            fx.mgr.recover(&old),
+            Err(AppError::RollbackSuperseded { .. })
+        ));
+        assert_eq!(tx_status(&fx, &old), TransactionStatus::Failed);
+        fx.mgr.rollback(&new).unwrap();
+        assert_eq!(fx.mgr.recover(&old).unwrap(), TransactionStatus::RolledBack);
     }
 
     #[test]
