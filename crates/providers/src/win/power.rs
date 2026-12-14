@@ -196,6 +196,32 @@ fn read_state(action: &ActionSpec, resource: &str) -> AppResult<Option<ResourceS
     }
 }
 
+/// Returns `action` with an unset `scheme_guid` replaced by `active`.
+///
+/// A `SetValue` without scheme targets "whatever plan is active". Journaling
+/// that literally would make rollback and drift checks follow a later plan
+/// switch and write the old value into the wrong plan, so the concrete GUID is
+/// pinned when the transaction runs. Actions that already name a scheme (and
+/// `ActivateScheme`) are returned unchanged.
+fn pin_scheme(action: &ActionSpec, active: &GUID) -> ActionSpec {
+    match action {
+        ActionSpec::PowerPlan(PowerPlanAction::SetValue {
+            scheme_guid: None,
+            subgroup_guid,
+            setting_guid,
+            ac_value,
+            dc_value,
+        }) => ActionSpec::PowerPlan(PowerPlanAction::SetValue {
+            scheme_guid: Some(format_guid(&from_guid(active))),
+            subgroup_guid: subgroup_guid.clone(),
+            setting_guid: setting_guid.clone(),
+            ac_value: *ac_value,
+            dc_value: *dc_value,
+        }),
+        other => other.clone(),
+    }
+}
+
 fn plan_action(action: &ActionSpec) -> AppResult<&PowerPlanAction> {
     ensure_kind(KIND, action)?;
     match action {
@@ -207,6 +233,19 @@ fn plan_action(action: &ActionSpec) -> AppResult<&PowerPlanAction> {
 impl SystemProvider for PowerPlanProvider {
     fn kind(&self) -> ProviderKind {
         KIND
+    }
+
+    fn resolve_action(&self, action: &ActionSpec) -> AppResult<ActionSpec> {
+        plan_action(action)?;
+        match action {
+            ActionSpec::PowerPlan(PowerPlanAction::SetValue {
+                scheme_guid: None, ..
+            }) => {
+                let resource = action.resource_id();
+                Ok(pin_scheme(action, &active_scheme(resource.as_str())?))
+            }
+            other => Ok(other.clone()),
+        }
     }
 
     fn read(&self, action: &ActionSpec) -> AppResult<StateSnapshot> {
@@ -277,5 +316,46 @@ impl SystemProvider for PowerPlanProvider {
     fn verify(&self, action: &ActionSpec) -> AppResult<VerifyOutcome> {
         let live = self.read(action)?;
         Ok(verify_from_snapshot(action, &live))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HIGH_PERF: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+    const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+    const SUBGROUP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
+    const SETTING: &str = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d";
+
+    fn set_value(scheme: Option<&str>) -> ActionSpec {
+        ActionSpec::PowerPlan(PowerPlanAction::SetValue {
+            scheme_guid: scheme.map(str::to_owned),
+            subgroup_guid: SUBGROUP.into(),
+            setting_guid: SETTING.into(),
+            ac_value: 1,
+            dc_value: 0,
+        })
+    }
+
+    #[test]
+    fn unset_scheme_is_pinned_to_the_active_plan() {
+        let active = parse(HIGH_PERF).unwrap();
+        let pinned = pin_scheme(&set_value(None), &active);
+        assert_eq!(pinned, set_value(Some(HIGH_PERF)));
+        // Different active plans must produce different journal resources.
+        let other = pin_scheme(&set_value(None), &parse(BALANCED).unwrap());
+        assert_ne!(pinned.resource_id(), other.resource_id());
+    }
+
+    #[test]
+    fn explicit_scheme_and_activation_are_left_untouched() {
+        let active = parse(HIGH_PERF).unwrap();
+        let explicit = set_value(Some(BALANCED));
+        assert_eq!(pin_scheme(&explicit, &active), explicit);
+        let activate = ActionSpec::PowerPlan(PowerPlanAction::ActivateScheme {
+            scheme_guid: BALANCED.into(),
+        });
+        assert_eq!(pin_scheme(&activate, &active), activate);
     }
 }

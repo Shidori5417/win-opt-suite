@@ -23,6 +23,9 @@ pub(crate) struct FakeInner {
     pub fail_revert: BTreeSet<ResourceId>,
     /// Ordered log of `apply:<resource>` / `revert:<resource>` calls.
     pub log: Vec<String>,
+    /// When set, `resolve_action` pins every registry action to the value name
+    /// `<name><suffix>` (stands in for e.g. "the active power scheme").
+    pub pin_suffix: Option<String>,
 }
 
 /// Cloneable handle: one clone is boxed into the registry, the test keeps
@@ -64,6 +67,18 @@ fn check(action: &ActionSpec) -> AppResult<()> {
 impl SystemProvider for FakeProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Registry
+    }
+
+    fn resolve_action(&self, action: &ActionSpec) -> AppResult<ActionSpec> {
+        check(action)?;
+        match (self.with(|i| i.pin_suffix.clone()), action) {
+            (Some(suffix), ActionSpec::Registry(r)) => {
+                let mut pinned = r.clone();
+                pinned.value_name = format!("{}{suffix}", r.value_name);
+                Ok(ActionSpec::Registry(pinned))
+            }
+            _ => Ok(action.clone()),
+        }
     }
 
     fn read(&self, action: &ActionSpec) -> AppResult<StateSnapshot> {
