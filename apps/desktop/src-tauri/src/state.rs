@@ -4,7 +4,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use core_engine::{FileLock, ProviderRegistry, Store, TransactionManager};
+#[cfg(not(windows))]
+use core_engine::FileLock;
+use core_engine::{ProviderRegistry, Store, TransactionLock, TransactionManager};
 use shared_types::{AppError, AppResult};
 
 /// Shared desktop shell state managed by Tauri.
@@ -137,6 +139,7 @@ fn open_store(db_path: &Path) -> AppResult<Store> {
     Store::open(db_path)
 }
 
+#[cfg(not(windows))]
 fn lock_path_for_db(db_path: &Path) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(".lock");
@@ -151,10 +154,25 @@ fn build_registry() -> AppResult<ProviderRegistry> {
     Ok(registry)
 }
 
+/// Cross-process transaction lock (ADR-0004). Must be the same mechanism as
+/// `opti-cli`, otherwise the desktop app and the CLI would not exclude each
+/// other: Windows uses the `Global\` named mutex, other platforms a lock file.
+fn transaction_lock(db_path: &Path) -> Box<dyn TransactionLock> {
+    #[cfg(windows)]
+    {
+        let _ = db_path;
+        Box::new(providers::NamedMutexLock::new())
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(FileLock::new(lock_path_for_db(db_path)))
+    }
+}
+
 fn open_manager(db_path: &Path) -> AppResult<TransactionManager> {
     let store = open_store(db_path)?;
     let registry = build_registry()?;
-    let lock = Box::new(FileLock::new(lock_path_for_db(db_path)));
+    let lock = transaction_lock(db_path);
     Ok(TransactionManager::new(store, registry, lock))
 }
 
@@ -179,6 +197,23 @@ mod tests {
 
         let none_args = vec![OsString::from("winoptsuite")];
         assert_eq!(parse_db_arg(none_args), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn desktop_lock_excludes_the_cli_named_mutex() {
+        let desktop = transaction_lock(Path::new("unused.db"));
+        let guard = desktop.acquire().expect("desktop acquires the lock");
+        // Another thread stands in for another process (e.g. `opti-cli`).
+        let cli = std::thread::spawn(|| providers::NamedMutexLock::new().acquire().err())
+            .join()
+            .expect("thread");
+        assert_eq!(cli, Some(AppError::LockUnavailable));
+        drop(guard);
+        let again = std::thread::spawn(|| providers::NamedMutexLock::new().acquire().map(|_| ()))
+            .join()
+            .expect("thread");
+        assert!(again.is_ok());
     }
 
     #[test]

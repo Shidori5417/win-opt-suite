@@ -29,6 +29,19 @@ pub trait SystemProvider: Send + Sync {
     /// The single provider kind this adapter handles.
     fn kind(&self) -> ProviderKind;
 
+    /// Pins context-dependent parts of `action` (for example "the currently
+    /// active power scheme") to concrete values.
+    ///
+    /// The `TransactionManager` calls this once per step, **before** `read`,
+    /// and uses the returned action for `read`, `apply`, `verify`, the journal
+    /// and every later `revert` / drift check. Without it, a later change of
+    /// the context (the user switches the active power plan) would redirect
+    /// a rollback or a drift check to a different resource than the one that
+    /// was changed. The default returns the action unchanged.
+    fn resolve_action(&self, action: &ActionSpec) -> AppResult<ActionSpec> {
+        Ok(action.clone())
+    }
+
     fn read(&self, action: &ActionSpec) -> AppResult<StateSnapshot>;
 
     fn apply(&self, action: &ActionSpec) -> AppResult<()>;

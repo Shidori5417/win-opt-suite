@@ -277,11 +277,17 @@ impl TransactionManager {
 
     /// Forward path: read -> persist PENDING -> apply -> verify -> APPLIED.
     fn run_steps(&self, id: &TransactionId, plan: &[(TweakId, ActionSpec)]) -> AppResult<()> {
-        for (index, (tweak_id, action)) in plan.iter().enumerate() {
+        for (index, (tweak_id, planned)) in plan.iter().enumerate() {
             let seq = u32::try_from(index).map_err(|_| AppError::Internal {
                 message: "too many actions in one transaction".to_owned(),
             })?;
-            let provider = self.registry.get(action.provider_kind())?;
+            let provider = self.registry.get(planned.provider_kind())?;
+
+            // Pin "active power scheme"-style targets now so that the journal,
+            // rollback and drift checks all address the resource that was
+            // actually changed, even if the context changes later.
+            let resolved = provider.resolve_action(planned)?;
+            let action = &resolved;
 
             let snapshot = provider.read(action)?;
             if !snapshot.is_consistent() {
@@ -583,6 +589,31 @@ mod tests {
         assert_eq!(tx_status(&fx, &old), TransactionStatus::Failed);
         fx.mgr.rollback(&new).unwrap();
         assert_eq!(fx.mgr.recover(&old).unwrap(), TransactionStatus::RolledBack);
+    }
+
+    #[test]
+    fn journal_and_rollback_use_the_pinned_action_not_the_planned_one() {
+        let fx = fx();
+        // The provider pins the planned target (like "active power scheme" ->
+        // a concrete GUID). Rollback must hit the pinned resource even though
+        // the planned action now means something else.
+        fx.provider.with(|i| i.pin_suffix = Some("@plan-a".into()));
+        fx.provider.set(&reg("A@plan-a", 0), dword(7));
+        fx.provider.set(&reg("A@plan-b", 0), dword(9));
+        let manifests = vec![manifest("tweak.pin", vec![reg("A", 1)])];
+        let id = fx.mgr.apply(&manifests, None, &facts()).unwrap();
+
+        assert_eq!(fx.provider.get(&reg("A@plan-a", 0)), Some(dword(1)));
+        assert_eq!(fx.provider.get(&reg("A", 0)), None);
+        let steps = fx.mgr.store().steps(&id).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].action, reg("A@plan-a", 1));
+
+        // The "active plan" changes after the transaction.
+        fx.provider.with(|i| i.pin_suffix = Some("@plan-b".into()));
+        fx.mgr.rollback(&id).unwrap();
+        assert_eq!(fx.provider.get(&reg("A@plan-a", 0)), Some(dword(7)));
+        assert_eq!(fx.provider.get(&reg("A@plan-b", 0)), Some(dword(9)));
     }
 
     #[test]
